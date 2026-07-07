@@ -32,6 +32,13 @@ namespace Listenarr.Infrastructure.Search.Providers.MyAnonamouse
         private readonly HttpClient _httpClient;
         private readonly IIndexerRepository _indexerRepository;
 
+        // MAM caps a page at 100 results; deeper recall requires paging via tor[startNumber].
+        private const int PerPage = 100;
+        // Default ceiling on how many results a single search retrieves (≈3 page requests).
+        private const int DefaultMaxResults = 300;
+        // Below this many hits from the precise phrase pass, widen to a broad loose-token pass.
+        private const int PhraseFallbackThreshold = 5;
+
         public string IndexerType => "MyAnonamouse";
 
         public MyAnonamouseSearchProvider(
@@ -59,60 +66,32 @@ namespace Listenarr.Infrastructure.Search.Providers.MyAnonamouse
                     return new List<IndexerSearchResult>();
                 }
 
-                var searchUri = MyAnonamouseRequestFactory.BuildSearchUri(indexer, query, request);
                 using var disposableClient = _httpClient.BaseAddress == null
                     ? MyAnonamouseHelper.CreateAuthenticatedHttpClient(mamId, indexer.Url)
                     : null;
                 HttpClient httpClientToUse = disposableClient ?? _httpClient;
                 var addCookieHeader = _httpClient.BaseAddress != null;
 
-                _logger.LogDebug(
-                    "MyAnonamouse API URL: {Url}",
-                    LogRedaction.RedactText(
-                        searchUri.GetLeftPart(UriPartial.Path),
-                        LogRedaction.GetSensitiveValuesFromEnvironment().Concat(new[] { indexer.ApiKey ?? string.Empty })));
+                var context = new MamSearchContext(indexer, request, mamId, httpClientToUse, addCookieHeader);
+                var isMultiWord = query.Trim().Contains(' ');
 
-                var (searchResponse, _) = await OutboundRequestSecurity.SendWithValidatedRedirectsAsync(
-                    uri => MyAnonamouseRequestFactory.CreateSearchRequest(uri, mamId, addCookieHeader),
-                    searchUri,
-                    httpClientToUse,
-                    _logger,
-                    allowPrivateTargets: true);
-                using var response = searchResponse;
-                if (!response.IsSuccessStatusCode)
+                // Pass 1 (precision): quote multi-word queries as an exact phrase and restrict to
+                // title/series fields. MAM has no relevance sort and treats spaces as a loose AND
+                // across all enabled fields, so an unquoted broad query buries the literal match.
+                var results = await PaginatedSearchAsync(context, query, exactPhrase: isMultiWord, titleFieldsOnly: isMultiWord);
+
+                // Pass 2 (recall): if the phrase pass was thin, fall back to a broad loose-token
+                // search across all fields and merge, deduping by result identity.
+                if (isMultiWord && results.Count < PhraseFallbackThreshold)
                 {
-                    _logger.LogWarning("MyAnonamouse returned status {Status}", response.StatusCode);
-                    var errorContent = await response.Content.ReadAsStringAsync();
-                    _logger.LogWarning("MyAnonamouse error response: {Content}", LogRedaction.RedactText(errorContent, LogRedaction.GetSensitiveValuesFromEnvironment().Concat(new[] { indexer.ApiKey ?? string.Empty })));
-                    return new List<IndexerSearchResult>();
+                    var broad = await PaginatedSearchAsync(context, query, exactPhrase: false, titleFieldsOnly: false);
+                    results = MergeDedupe(results, broad);
                 }
 
-                // Capture and persist an updated mam_id cookie if the tracker provided one in Set-Cookie
-                try
-                {
-                    var newMam = MyAnonamouseHelper.TryExtractMamIdFromResponse(response);
-                    if (!string.IsNullOrEmpty(newMam) && !string.Equals(newMam, mamId, StringComparison.Ordinal))
-                    {
-                        _logger.LogInformation("MyAnonamouse: received updated mam_id from response for indexer {Name}", indexer.Name);
-                        var idx = await _indexerRepository.GetByIdAsync(indexer.Id);
-                        if (idx != null)
-                        {
-                            idx.AdditionalSettings = MyAnonamouseHelper.UpdateMamIdInAdditionalSettings(idx.AdditionalSettings, newMam);
-                            await _indexerRepository.UpdateAsync(idx);
-                            mamId = newMam;
-                        }
-                    }
-                }
-                catch (Exception exMam) when (exMam is not OperationCanceledException && exMam is not OutOfMemoryException && exMam is not StackOverflowException)
-                {
-                    _logger.LogDebug(exMam, "Failed to persist updated mam_id from MyAnonamouse response");
-                }
+                mamId = context.MamId;
 
-                var jsonResponse = await response.Content.ReadAsStringAsync();
-                _logger.LogDebug("MyAnonamouse raw response: {Response}", jsonResponse);
-                var results = MyAnonamouseResponseParser.Parse(jsonResponse, indexer, _logger);
-
-                // Optional per-result enrichment: fetch individual item pages to populate missing fields
+                // Optional per-result enrichment: fetch individual item pages to populate missing
+                // fields. Runs once on the fully aggregated set.
                 try
                 {
                     // Respect global IncludeEnrichment and per-indexer MyAnonamouse options
@@ -137,6 +116,139 @@ namespace Listenarr.Infrastructure.Search.Providers.MyAnonamouse
                 _logger.LogError(ex, "Error searching MyAnonamouse indexer {Name}", indexer.Name);
                 return new List<IndexerSearchResult>();
             }
+        }
+
+        // Repeatedly fetches pages (tor[startNumber] += PerPage) until MAM returns a short/empty
+        // page, a hard error, or the result cap is reached.
+        private async Task<List<IndexerSearchResult>> PaginatedSearchAsync(
+            MamSearchContext context,
+            string query,
+            bool exactPhrase,
+            bool titleFieldsOnly)
+        {
+            var cap = context.Request?.Cap is int configuredCap && configuredCap > 0 ? configuredCap : DefaultMaxResults;
+            var maxPages = (cap / PerPage) + 2; // safety bound so a misbehaving tracker can't loop forever
+            var accumulated = new List<IndexerSearchResult>();
+            var startNumber = 0;
+
+            for (var page = 0; page < maxPages; page++)
+            {
+                var searchUri = MyAnonamouseRequestFactory.BuildSearchUri(
+                    context.Indexer, query, context.Request, PerPage, startNumber, exactPhrase, titleFieldsOnly);
+
+                var pageResults = await FetchSinglePageAsync(context, searchUri);
+                if (pageResults == null)
+                {
+                    break; // hard error already logged
+                }
+
+                accumulated.AddRange(pageResults);
+
+                // A page shorter than PerPage is the last page; MAM also returns an empty data set
+                // (parsed to zero results) once startNumber runs past the total.
+                if (pageResults.Count < PerPage || accumulated.Count >= cap)
+                {
+                    break;
+                }
+
+                startNumber += PerPage;
+            }
+
+            return accumulated.Count > cap ? accumulated.Take(cap).ToList() : accumulated;
+        }
+
+        // Fetches and parses one page. Returns null on a hard HTTP failure, otherwise the parsed
+        // (possibly empty) result list. Persists a refreshed mam_id cookie when the tracker rotates it.
+        private async Task<List<IndexerSearchResult>?> FetchSinglePageAsync(MamSearchContext context, Uri searchUri)
+        {
+            _logger.LogDebug(
+                "MyAnonamouse API URL: {Url}",
+                LogRedaction.RedactText(
+                    searchUri.GetLeftPart(UriPartial.Path),
+                    LogRedaction.GetSensitiveValuesFromEnvironment().Concat(new[] { context.Indexer.ApiKey ?? string.Empty })));
+
+            var (searchResponse, _) = await OutboundRequestSecurity.SendWithValidatedRedirectsAsync(
+                uri => MyAnonamouseRequestFactory.CreateSearchRequest(uri, context.MamId, context.AddCookieHeader),
+                searchUri,
+                context.HttpClient,
+                _logger,
+                allowPrivateTargets: true);
+            using var response = searchResponse;
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("MyAnonamouse returned status {Status}", response.StatusCode);
+                var errorContent = await response.Content.ReadAsStringAsync();
+                _logger.LogWarning("MyAnonamouse error response: {Content}", LogRedaction.RedactText(errorContent, LogRedaction.GetSensitiveValuesFromEnvironment().Concat(new[] { context.Indexer.ApiKey ?? string.Empty })));
+                return null;
+            }
+
+            // Capture and persist an updated mam_id cookie if the tracker provided one in Set-Cookie
+            try
+            {
+                var newMam = MyAnonamouseHelper.TryExtractMamIdFromResponse(response);
+                if (!string.IsNullOrEmpty(newMam) && !string.Equals(newMam, context.MamId, StringComparison.Ordinal))
+                {
+                    _logger.LogInformation("MyAnonamouse: received updated mam_id from response for indexer {Name}", context.Indexer.Name);
+                    var idx = await _indexerRepository.GetByIdAsync(context.Indexer.Id);
+                    if (idx != null)
+                    {
+                        idx.AdditionalSettings = MyAnonamouseHelper.UpdateMamIdInAdditionalSettings(idx.AdditionalSettings, newMam);
+                        await _indexerRepository.UpdateAsync(idx);
+                        context.MamId = newMam;
+                    }
+                }
+            }
+            catch (Exception exMam) when (exMam is not OperationCanceledException && exMam is not OutOfMemoryException && exMam is not StackOverflowException)
+            {
+                _logger.LogDebug(exMam, "Failed to persist updated mam_id from MyAnonamouse response");
+            }
+
+            var jsonResponse = await response.Content.ReadAsStringAsync();
+            _logger.LogDebug("MyAnonamouse raw response: {Response}", jsonResponse);
+            return MyAnonamouseResponseParser.Parse(jsonResponse, context.Indexer, _logger);
+        }
+
+        // Concatenate two passes, keeping the primary (phrase) ordering first and dropping
+        // duplicates by result identity (page URL, download reference, or id).
+        private static List<IndexerSearchResult> MergeDedupe(List<IndexerSearchResult> primary, List<IndexerSearchResult> secondary)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var merged = new List<IndexerSearchResult>(primary.Count + secondary.Count);
+            foreach (var result in primary.Concat(secondary))
+            {
+                var key = !string.IsNullOrWhiteSpace(result.ResultUrl)
+                    ? result.ResultUrl
+                    : !string.IsNullOrWhiteSpace(result.DownloadReference)
+                        ? result.DownloadReference
+                        : result.Id;
+
+                if (string.IsNullOrWhiteSpace(key) || seen.Add(key))
+                {
+                    merged.Add(result);
+                }
+            }
+
+            return merged;
+        }
+
+        // Carries the per-search HTTP context so paging/fallback passes reuse one client and can
+        // propagate a rotated mam_id across pages.
+        private sealed class MamSearchContext
+        {
+            public MamSearchContext(Indexer indexer, SearchRequest? request, string mamId, HttpClient httpClient, bool addCookieHeader)
+            {
+                Indexer = indexer;
+                Request = request;
+                MamId = mamId;
+                HttpClient = httpClient;
+                AddCookieHeader = addCookieHeader;
+            }
+
+            public Indexer Indexer { get; }
+            public SearchRequest? Request { get; }
+            public string MamId { get; set; }
+            public HttpClient HttpClient { get; }
+            public bool AddCookieHeader { get; }
         }
 
         private async Task EnrichMyAnonamouseResultsAsync(Indexer indexer, List<IndexerSearchResult> results, int topN, string? mamId, HttpClient httpClient)

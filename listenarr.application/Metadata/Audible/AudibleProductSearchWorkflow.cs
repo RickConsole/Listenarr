@@ -49,7 +49,10 @@ namespace Listenarr.Application.Metadata.Audible
                 };
             }
 
-            var response = await SearchProductsDirectAsync(
+            // Keyword pass: Audible relevance across all fields. Broad, but a common word like
+            // "napoleon" is dominated by loosely-related titles, so the exact title can fall
+            // outside the first page.
+            var keywordResponse = await SearchProductsDirectAsync(
                 query: normalizedTitle,
                 title: null,
                 author: null,
@@ -61,16 +64,9 @@ namespace Listenarr.Application.Metadata.Audible
                 language: language,
                 sortBy: "Relevance");
 
-            if (response.Results.Count > 0)
-            {
-                return ToSearchResponse(response);
-            }
-
-            _logger.LogInformation(
-                "Audible keyword title search returned no results for '{Title}' in region {Region}; retrying title-field search",
-                LogRedaction.SanitizeText(normalizedTitle),
-                AudibleRequestHelper.NormalizeRegion(region));
-
+            // Title-field pass: relevance scoped to the title field, which surfaces exact/near
+            // title matches (e.g. "Napoleon: A Life") that the keyword pass buries. Previously
+            // this ran only when the keyword pass returned nothing, and sorted alphabetically.
             var titleFieldResponse = await SearchProductsDirectAsync(
                 query: null,
                 title: normalizedTitle,
@@ -81,8 +77,36 @@ namespace Listenarr.Application.Metadata.Audible
                 limit: limit,
                 region: region,
                 language: language,
-                sortBy: "Title");
-            return ToSearchResponse(titleFieldResponse);
+                sortBy: "Relevance");
+
+            // Merge both pools (keyword order first) and dedupe by ASIN so the exact-title match
+            // is present for the downstream relevance re-rank to surface.
+            var merged = MergeResultsByAsin(keywordResponse.Results, titleFieldResponse.Results);
+            return new AudibleSearchResponse
+            {
+                Results = merged,
+                TotalResults = merged.Count
+            };
+        }
+
+        // Concatenate two result pools, preserving the primary ordering and dropping duplicates
+        // by ASIN (falling back to title when an ASIN is missing).
+        private static List<AudibleSearchResult> MergeResultsByAsin(
+            List<AudibleSearchResult> primary,
+            List<AudibleSearchResult> secondary)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var merged = new List<AudibleSearchResult>(primary.Count + secondary.Count);
+            foreach (var result in primary.Concat(secondary))
+            {
+                var key = !string.IsNullOrWhiteSpace(result.Asin) ? result.Asin : result.Title;
+                if (string.IsNullOrWhiteSpace(key) || seen.Add(key))
+                {
+                    merged.Add(result);
+                }
+            }
+
+            return merged;
         }
 
         public async Task<AudibleSearchResponse?> SearchByIsbnAsync(string isbn, int page, int limit, string region, string? language)

@@ -51,7 +51,13 @@ namespace Listenarr.Application.Search.Core
                         language);
                     if (simpleAudibleResults?.Any() == true)
                     {
-                        return simpleAudibleResults;
+                        // Audible returns these in its own keyword-relevance order, which can bury
+                        // an exact-title match (e.g. "napoleon" -> "Napoleon: A Life"). Re-rank by
+                        // our query relevance, boosting exact/prefix title matches, before returning.
+                        var relevanceTerm = !string.IsNullOrWhiteSpace(titleVal)
+                            ? titleVal
+                            : (!string.IsNullOrWhiteSpace(actualQuery) ? actualQuery : query);
+                        return RankAndLimitByRelevance(simpleAudibleResults, relevanceTerm, returnLimit);
                     }
 
                     var authorAudibleResults = await _audibleAuthorSearchWorkflow.TrySearchAsync(
@@ -411,6 +417,46 @@ namespace Listenarr.Application.Search.Core
         public async Task<List<ApiConfiguration>> GetEnabledMetadataSourcesAsync()
         {
             return await _metadataSourceCatalog.GetEnabledMetadataSourcesAsync();
+        }
+
+        // Re-ranks Audible-first metadata results by how well their title matches the query term,
+        // strongly boosting exact/prefix title matches, then applies returnLimit. Ordering only.
+        private static List<MetadataSearchResult> RankAndLimitByRelevance(List<MetadataSearchResult> items, string term, int returnLimit)
+        {
+            if (items == null || items.Count == 0 || string.IsNullOrWhiteSpace(term))
+            {
+                return items ?? new List<MetadataSearchResult>();
+            }
+
+            var ranked = items
+                .Select(item => new { Item = item, Score = ScoreMetadataRelevance(item, term) })
+                .OrderByDescending(scored => scored.Score)
+                .Select(scored => scored.Item)
+                .ToList();
+
+            return returnLimit > 0 && ranked.Count > returnLimit
+                ? ranked.Take(returnLimit).ToList()
+                : ranked;
+        }
+
+        private static double ScoreMetadataRelevance(MetadataSearchResult item, string term)
+        {
+            var title = (item.Title ?? string.Empty).Trim();
+            var containment = SearchResultMatchEvaluator.ComputeContainmentScore(SearchResultConverters.ToSearchResult(item), term);
+            var fuzzy = SearchResultMatchEvaluator.ComputeFuzzySimilarity(title, term);
+            var score = (0.6 * containment) + (0.4 * fuzzy);
+
+            // Boost so the literal title wins over loosely-related books with the same keyword.
+            if (title.Equals(term, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 1.0;
+            }
+            else if (title.StartsWith(term, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 0.5;
+            }
+
+            return score;
         }
     }
 }

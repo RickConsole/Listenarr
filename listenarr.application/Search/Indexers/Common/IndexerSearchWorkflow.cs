@@ -145,7 +145,11 @@ public class IndexerSearchWorkflow
             }
 
             request = ApplyIndexerMamOptions(indexer, request);
-            return await SearchIndexerAsync(indexer, query, category, request);
+            var results = await SearchIndexerAsync(indexer, query, category, request);
+
+            // Indexers have no relevance sort, so re-rank by title-vs-query relevance before the
+            // UI renders them. Ordering only — recall is preserved.
+            return IndexerResultRelevanceRanker.Rank(results, query);
         }
         catch (Exception ex) when (ex is not OperationCanceledException && ex is not OutOfMemoryException && ex is not StackOverflowException)
         {

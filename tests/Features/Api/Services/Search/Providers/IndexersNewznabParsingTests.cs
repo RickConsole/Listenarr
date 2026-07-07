@@ -287,15 +287,17 @@ namespace Listenarr.Tests.Features.Api.Services.Search.Providers
                 }
             };
 
-            await provider.SearchAsync(db.Indexers.First(i => i.Implementation == "MyAnonamouse"), "Test Title", null, request);
+            // Single-word query keeps this focused on option mapping. A multi-word query would
+            // trigger the exact-phrase pass, which intentionally narrows the searched fields.
+            await provider.SearchAsync(db.Indexers.First(i => i.Implementation == "MyAnonamouse"), "Napoleon", null, request);
 
             Assert.NotNull(capturedUri);
             var q = capturedUri?.Query ?? string.Empty;
             Assert.Contains(Uri.EscapeDataString("tor[srchIn][description]") + "=false", q);
             Assert.Contains(Uri.EscapeDataString("tor[srchIn][series]") + "=true", q);
             Assert.Contains(Uri.EscapeDataString("tor[srchIn][filenames]") + "=true", q);
-            // browse_lang uses [] notation; provider currently uses the default '1' value unless overridden by request processing - assert presence
-            Assert.Contains(Uri.EscapeDataString("tor[browse_lang][]") + "=1", q);
+            // browse_lang honors the configured SearchLanguage ("2") instead of a hardcoded English "1".
+            Assert.Contains(Uri.EscapeDataString("tor[browse_lang][]") + "=2", q);
             Assert.Contains(Uri.EscapeDataString("tor[onlyFreeleech]") + "=1", q);
             Assert.Contains(Uri.EscapeDataString("tor[freeleechWedge]") + "=required", q);
         }

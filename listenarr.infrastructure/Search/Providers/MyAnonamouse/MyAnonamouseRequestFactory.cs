@@ -16,7 +16,14 @@ internal static class MyAnonamouseRequestFactory
     private const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
-    public static Uri BuildSearchUri(Indexer indexer, string query, SearchRequest? request = null, int perPage = 100)
+    public static Uri BuildSearchUri(
+        Indexer indexer,
+        string query,
+        SearchRequest? request = null,
+        int perPage = 100,
+        int startNumber = 0,
+        bool exactPhrase = false,
+        bool titleFieldsOnly = false)
     {
         var (parsedTitle, parsedAuthor) = ParseTitleAuthorFromQuery(query);
         var searchType = "all";
@@ -59,9 +66,19 @@ internal static class MyAnonamouseRequestFactory
             }
         }
 
+        // For an exact-phrase title pass, restrict matching to title/series so a query like
+        // "the hobbit" cannot match on an author/narrator bio or an unrelated file listing.
+        if (titleFieldsOnly)
+        {
+            searchFields["author"] = false;
+            searchFields["narrator"] = false;
+            searchFields["filenames"] = false;
+            searchFields["filetype"] = false;
+        }
+
         var queryParameters = new List<KeyValuePair<string, string>>
         {
-            new("tor[text]", query),
+            new("tor[text]", BuildSearchText(query, exactPhrase)),
             new("tor[searchIn]", "torrents")
         };
 
@@ -71,10 +88,22 @@ internal static class MyAnonamouseRequestFactory
         }
 
         queryParameters.Add(new("tor[main_cat][]", "13"));
-        queryParameters.Add(new("tor[browse_lang][]", "1"));
+
+        // Language: only restrict when the user configured SearchLanguage. Absent = all languages,
+        // matching the MAM website default. Previously this was hardcoded to "1" (English only),
+        // which silently excluded every non-English (and every untagged) result.
+        var searchLanguage = request?.MyAnonamouse?.SearchLanguage;
+        if (!string.IsNullOrWhiteSpace(searchLanguage))
+        {
+            foreach (var languageId in searchLanguage.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                queryParameters.Add(new("tor[browse_lang][]", languageId));
+            }
+        }
+
         queryParameters.Add(new("tor[browseFlagsHideVsShow]", "0"));
         queryParameters.Add(new("tor[sortType]", "default"));
-        queryParameters.Add(new("tor[startNumber]", "0"));
+        queryParameters.Add(new("tor[startNumber]", startNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         queryParameters.Add(new("tor[perpage]", perPage.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
         foreach (var field in searchFields)
@@ -130,6 +159,20 @@ internal static class MyAnonamouseRequestFactory
         }
 
         return request;
+    }
+
+    // MAM's tor[text] is a boolean DSL: spaces are a loose AND of tokens, while a quoted
+    // "phrase" forces an exact, adjacent match. Quote genuine multi-word queries when an
+    // exact-phrase pass is requested; single tokens gain nothing from quoting.
+    private static string BuildSearchText(string query, bool exactPhrase)
+    {
+        var trimmed = (query ?? string.Empty).Trim();
+        if (!exactPhrase || trimmed.Length == 0 || !trimmed.Contains(' '))
+        {
+            return trimmed;
+        }
+
+        return $"\"{trimmed}\"";
     }
 
     private static (string? Title, string? Author) ParseTitleAuthorFromQuery(string query)

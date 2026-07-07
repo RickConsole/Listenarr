@@ -145,6 +145,12 @@
                       <component :is="getSortIcon('Quality')" class="sort-icon" />
                     </span>
                   </th>
+                  <th class="col-relevance sortable" @click="setSort('Relevance')">
+                    <span class="header-content">
+                      Relevance
+                      <component :is="getSortIcon('Relevance')" class="sort-icon" />
+                    </span>
+                  </th>
                   <th class="col-score sortable" @click="setSort('Score')">
                     <span class="header-content">
                       Score
@@ -221,6 +227,12 @@
                     <span v-else-if="result.format" class="quality-badge format-only">
                       {{ result.format }}
                     </span>
+                  </td>
+                  <td class="col-relevance">
+                    <span v-if="relevanceRanks.get(result.id) !== undefined" class="relevance-badge"
+                      >#{{ (relevanceRanks.get(result.id) ?? 0) + 1 }}</span
+                    >
+                    <span v-else class="relevance-badge unknown">-</span>
                   </td>
                   <td class="col-score">
                     <div v-if="getResultScore(result.id)" class="score-cell">
@@ -315,7 +327,10 @@ const searchedIndexers = ref(0)
 const totalIndexers = ref(0)
 const qualityScores = ref<Map<string, QualityScore>>(new Map())
 const qualityProfile = ref<QualityProfile | null>(null)
-const sortBy = ref<SearchSortBy | 'Score'>('Score')
+// Backend relevance rank (0 = best match) captured per result id, used by the default
+// 'Relevance' ordering so it survives client-side re-sorts by other columns.
+const relevanceRanks = ref<Map<string, number>>(new Map())
+const sortBy = ref<SearchSortBy | 'Score' | 'Relevance'>('Relevance')
 const sortDirection = ref<SearchSortDirection>('Descending')
 const searchQuery = ref('')
 
@@ -331,6 +346,20 @@ watch(
 )
 
 const displayResults = computed(() => {
+  // Default ordering: backend relevance rank (0 = best). Derived from a stable rank map so it
+  // holds even after the user sorts by another column and back.
+  if (sortBy.value === 'Relevance') {
+    const asc = sortDirection.value === 'Ascending'
+    const copy = results.value.slice()
+    copy.sort((a, b) => {
+      const ra = relevanceRanks.value.get(a.id) ?? Number.MAX_SAFE_INTEGER
+      const rb = relevanceRanks.value.get(b.id) ?? Number.MAX_SAFE_INTEGER
+      // Descending (default) surfaces the best match (lowest rank) first.
+      return asc ? rb - ra : ra - rb
+    })
+    return copy
+  }
+
   // When sorting by Score, return a sorted copy derived from `results` so
   // the view always reflects the desired order even if `results` is later
   // replaced by the search logic.
@@ -409,27 +438,26 @@ function shouldShowFormatFallback(result: SearchResult): boolean {
   return !qual.includes(fmt)
 }
 
-function setSort(column: SearchSortBy | 'Score') {
+function setSort(column: SearchSortBy | 'Score' | 'Relevance') {
   if (sortBy.value === column) {
     // Toggle direction if same column
     sortDirection.value = sortDirection.value === 'Ascending' ? 'Descending' : 'Ascending'
   } else {
     // New column, default to descending
-    sortBy.value = column as SearchSortBy
+    sortBy.value = column
     sortDirection.value = 'Descending'
   }
 
-  // For Score sorting, sort frontend results, otherwise re-search with backend sorting
+  // Relevance and Score are ordered client-side (Relevance reactively via displayResults);
+  // other columns re-run the search so their client-side ordering is reapplied.
   if (column === 'Score') {
-    // Frontend sorting for Score column
     sortFrontendResults()
-  } else {
-    // Backend sorting for other columns
+  } else if (column !== 'Relevance') {
     search()
   }
 }
 
-function getSortIcon(column: SearchSortBy | 'Score') {
+function getSortIcon(column: SearchSortBy | 'Score' | 'Relevance') {
   // Return a component reference for the current sort icon state.
   if (sortBy.value !== column) {
     return PhArrowsDownUp
@@ -620,6 +648,14 @@ async function search() {
 
     // Wait for all searches to complete
     await Promise.all(searchPromises)
+
+    // Capture the backend relevance order (results arrive already relevance-ranked per indexer)
+    // before any client-side column sort reorders the list, so the 'Relevance' view is stable.
+    const ranks = new Map<string, number>()
+    allResults.forEach((r, i) => {
+      if (!ranks.has(r.id)) ranks.set(r.id, i)
+    })
+    relevanceRanks.value = ranks
 
     // Apply backend sorting if needed (for non-Score columns)
     if (sortBy.value !== 'Score') {
@@ -1271,6 +1307,27 @@ function getScoreClass(score: number): string {
 
 .col-quality {
   width: 120px;
+}
+
+.col-relevance {
+  width: 90px;
+}
+
+.relevance-badge {
+  display: inline-block;
+  padding: 0.25rem 0.5rem;
+  background-color: rgba(46, 204, 113, 0.15);
+  border-radius: 4px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #2ecc71;
+  border: 1px solid rgba(46, 204, 113, 0.3);
+}
+
+.relevance-badge.unknown {
+  background-color: #3a3a3a;
+  color: #666;
+  border: none;
 }
 
 .col-actions {
